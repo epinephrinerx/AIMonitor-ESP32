@@ -1,4 +1,5 @@
 #include "model.h"
+#include "controls.h"
 #include <ArduinoJson.h>
 
 static void copyStr(char* dst, size_t size, const char* src) {
@@ -24,6 +25,9 @@ bool parseFrame(const char* line, Snapshot& out, String& error) {
     error = "now";
     return false;
   }
+  JsonVariantConst styleVar = doc.as<JsonObjectConst>()["style"];
+  s.style = styleFromField(!styleVar.isUnbound(),
+                           styleVar.is<const char*>() ? styleVar.as<const char*>() : nullptr);
 
   for (JsonObject jp : doc["p"].as<JsonArray>()) {
     if (s.count >= MAX_PROVIDERS) break;

@@ -1,6 +1,7 @@
 #include "ui.h"
 #include <TFT_eSPI.h>
 #include "logos.h"
+// HEADER_H, BODY_Y, BTN_*, CLOCK_W และพิกัดปุ่มใช้ค่าจาก controls.h (ค่าเดียวกับที่ headerHit ใช้)
 
 extern TFT_eSPI tft;
 
@@ -21,8 +22,6 @@ const char* const CAT_TITLE[CAT_COUNT] = {"Session", "Weekly", "Other"};
 
 // ขนาดจอเปลี่ยนตามทิศ: แนวนอน 320x240, แนวตั้ง 240x320 (อัปเดตใน uiOrientationChanged)
 int W = 320, H = 240;
-constexpr int HEADER_H = 28;
-constexpr int BODY_Y = HEADER_H + 2;
 int BODY_H = 240 - BODY_Y;
 
 // ใต้วงโค้ง: ชื่อ service (ฟอนต์ 4) + ชื่อย่อยของหน้าต่าง (ฟอนต์ 2, มีเมื่อจำเป็น) + นับถอยหลัง (ฟอนต์ 4)
@@ -51,14 +50,6 @@ bool lightTheme = false;
 constexpr int FRAME_MARGIN = 2, FRAME_W = 2, FRAME_PAD = 3;
 constexpr int FRAME_INSET = FRAME_MARGIN + FRAME_W + FRAME_PAD;
 
-// ปุ่มหมุนจอ: อยู่ซ้ายของนาฬิกาในแถบบน; ปุ่มสลับธีมอยู่ซ้ายของปุ่มหมุนจอ
-constexpr int CLOCK_W = 36;  // "00:00" ฟอนต์ 2
-constexpr int BTN_W = 28, BTN_H = 22, BTN_GAP = 6;
-constexpr int BTN_HIT_SLACK = 10;  // ขยายพื้นที่กดเผื่อ touch คลาดเล็กน้อย
-int btnX() { return W - 6 - CLOCK_W - 6 - BTN_W; }
-int themeBtnX() { return btnX() - BTN_GAP - BTN_W; }
-constexpr int BTN_Y = (HEADER_H - BTN_H) / 2;
-
 // รูปทรงเดียวกับ GaugeControl.cs: เริ่ม 140° กวาด 260° (WPF, 0° = 3 นาฬิกา ตามเข็ม)
 // TFT_eSPI นับ 0° = 6 นาฬิกา ตามเข็ม → 50° ถึง 310°
 constexpr uint32_t ARC_START = 50;
@@ -78,10 +69,14 @@ struct Layout {
 TFT_eSprite spr(&tft);
 TFT_eSprite hdr(&tft);
 int sprW = 0, sprH = 0;
-Category pageCat[CAT_COUNT];
+uint8_t pageCat[CAT_COUNT];  // ค่าของ enum Category: 0 Session, 1 Weekly, 2 Other
 int pageCount = 1;
-int page = 0;
-int lastDrawnKey = -1;  // หน้า + จำนวน gauge + มีบรรทัดย่อยไหม: เปลี่ยนเมื่อไรต้องล้างพื้นที่ทั้งหมด
+uint8_t selCat = 0;  // หน้าที่ผู้ใช้เลือก: เปลี่ยนได้ทางเดียวด้วย uiNextPage/uiSelectCategory
+int page = 0;        // หน้าที่แสดง: คำนวณจาก selCat ใน buildPages ทุกรอบ
+bool paused = false;
+uint8_t displayStyle = STYLE_GAUGE;
+bool snapSeen = false;  // รอบวาดล่าสุดมี snapshot หรือไม่ (uiShowingData)
+int lastDrawnKey = -1;  // หน้า + จำนวนรายการ + มีบรรทัดย่อยไหม + รูปแบบ (style): ((page * 32 + n) * 2 + hasSub) * 2 + displayStyle; เปลี่ยนเมื่อไรต้องล้างพื้นที่ทั้งหมด
 
 // หา word ใน s แบบไม่สนตัวพิมพ์ คืนตำแหน่งหรือ nullptr
 const char* findNoCase(const char* s, const char* word) {
@@ -101,6 +96,8 @@ Category categoryOf(const QuotaWindow& w) {
 bool hasData(const Provider& p) { return !p.err[0] && p.count > 0; }
 
 // หาว่ามีหน้าไหนบ้าง เรียงตาม Session, Weekly, อื่น ๆ
+// แก้เฉพาะหน้าที่แสดง (page) ห้ามแก้ selCat: หน้าที่ผู้ใช้เลือกหายชั่วคราวแสดงหน้าแรกแทน
+// แล้วกลับมาแสดงหน้าเดิมเมื่อหน้านั้นมีข้อมูลอีก (มีผลจริงตอน pause เพราะไม่ pause จะเปลี่ยนหน้าเอง)
 void buildPages(const Snapshot* s) {
   bool present[CAT_COUNT] = {};
   if (s)
@@ -108,9 +105,9 @@ void buildPages(const Snapshot* s) {
       for (int j = 0; j < s->p[i].count; j++) present[categoryOf(s->p[i].w[j])] = true;
   pageCount = 0;
   for (int c = 0; c < CAT_COUNT; c++)
-    if (present[c]) pageCat[pageCount++] = (Category)c;
+    if (present[c]) pageCat[pageCount++] = (uint8_t)c;
   if (pageCount == 0) pageCat[pageCount++] = CAT_SESSION;  // ไม่มีหน้าต่างเลย: หน้าเดียวแสดงเหตุผลของแต่ละ service
-  if (page >= pageCount) page = 0;
+  page = pageIndexFor(pageCat, pageCount, selCat);
 }
 
 void subLabel(const QuotaWindow& w, Category cat, char* out, size_t n);
@@ -208,6 +205,17 @@ void drawThemeIcon(TFT_eSprite& s, int cx, int cy, uint16_t color, uint16_t bg) 
   s.fillRect(cx, cy - r + 2, r - 1, 2 * r - 3, color);  // ครึ่งขวาทึบ
 }
 
+// ไอคอน pause: สองแท่งแนวตั้ง (⏸) กว้างแท่งละ 3 px สูง 10 px ห่างกัน 4 px กึ่งกลางปุ่ม
+void drawPauseIcon(TFT_eSprite& s, int cx, int cy, uint16_t color) {
+  s.fillRect(cx - 5, cy - 5, 3, 10, color);
+  s.fillRect(cx + 2, cy - 5, 3, 10, color);
+}
+
+// ไอคอนเล่นต่อ: สามเหลี่ยมชี้ขวา (▶) สูง 10 px กว้าง 9 px กึ่งกลางปุ่ม
+void drawPlayIcon(TFT_eSprite& s, int cx, int cy, uint16_t color) {
+  s.fillTriangle(cx - 4, cy - 5, cx - 4, cy + 5, cx + 4, cy, color);
+}
+
 void ensureSprite(int w, int h) {
   if (w == sprW && h == sprH) return;
   spr.deleteSprite();
@@ -283,33 +291,13 @@ void drawName(TFT_eSprite& s, const Provider& p, uint8_t font, int cx, int y, in
 
 // นับถอยหลังแบบละเอียดถึงวินาที เลือกรูปแบบที่ยาวที่สุดที่ใส่ช่องได้
 void drawCountdown(TFT_eSprite& s, uint32_t reset, uint32_t now, bool thin, int cx, int y, int maxW) {
-  if (reset == 0 || now == 0) return;
   char unit[24], compact[24];
-  if (reset <= now) {
-    strlcpy(unit, "reset now", sizeof unit);
-    strlcpy(compact, "now", sizeof compact);
-  } else {
-    unsigned long t = reset - now;
-    unsigned long d = t / 86400, h = (t % 86400) / 3600, m = (t % 3600) / 60, sec = t % 60;
-    if (d > 0) {
-      snprintf(unit, sizeof unit, "%lud %02luh %02lum", d, h, m);
-      snprintf(compact, sizeof compact, "%lud %02lu:%02lu", d, h, m);
-    } else if (h > 0) {
-      snprintf(unit, sizeof unit, "%luh %02lum %02lus", h, m, sec);
-      snprintf(compact, sizeof compact, "%lu:%02lu:%02lu", h, m, sec);
-    } else {
-      snprintf(unit, sizeof unit, "%lum %02lus", m, sec);
-      snprintf(compact, sizeof compact, "%lu:%02lu", m, sec);
-    }
-  }
+  if (!countdownText(reset, now, thin, unit, compact, sizeof unit)) return;
   s.setTextColor(cc.ink2, cc.bg);
   if (thin) {
     // Session: "xh yym zzs" เสมอ ฟอนต์ 2 ขนาดเดียวกับหน้า Weekly
-    char hms[24];
-    unsigned long t = reset > now ? reset - now : 0;
-    snprintf(hms, sizeof hms, "%luh %02lum %02lus", t / 3600, (t % 3600) / 60, t % 60);
     s.setTextDatum(TC_DATUM);
-    s.drawString(hms, cx, y + (FONT4_H - FONT2_H) / 2, 2);
+    s.drawString(unit, cx, y + (FONT4_H - FONT2_H) / 2, 2);
   } else {
     // Weekly: แบบเต็มด้วยฟอนต์ 4 ถ้าพอดี ไม่อย่างนั้นฟอนต์ 2
     s.setTextDatum(TC_DATUM);
@@ -324,6 +312,31 @@ void drawCountdown(TFT_eSprite& s, uint32_t reset, uint32_t now, bool thin, int 
   s.setTextFont(1);  // กลับไปใช้ฟอนต์ในตัว
 }
 
+// ข้อความสถานะและสี ใช้ร่วมกันระหว่างแบบ gauge และแบบแถบ
+uint16_t statusOf(const Provider& p, const QuotaWindow* w, char* out, size_t n) {
+  if (!w) {
+    strlcpy(out, p.err[0] ? p.err : "No data", n);
+    return p.err[0] ? C_SEV[SEV_CRITICAL] : cc.muted;
+  }
+  if (w->lock[0]) {
+    strlcpy(out, "Locked", n);
+    return C_SEV[SEV_CRITICAL];
+  }
+  if (p.stale) {
+    strlcpy(out, "Stale", n);
+    return cc.muted;
+  }
+  Severity sev = effectiveSeverity(*w);
+  strlcpy(out, w->hasPct ? SEV_LABEL[sev] : "", n);
+  return C_SEV[sev];
+}
+
+void drawFrame(TFT_eSprite& s, int w, int h) {
+  for (int k = 0; k < FRAME_W; k++)
+    s.drawRoundRect(FRAME_MARGIN + k, FRAME_MARGIN + k, w - 2 * (FRAME_MARGIN + k),
+                    h - 2 * (FRAME_MARGIN + k), 8 - k, cc.frame);
+}
+
 void drawHeader(const UiState& st) {
   if (!hdr.created()) {
     hdr.setColorDepth(16);
@@ -332,7 +345,7 @@ void drawHeader(const UiState& st) {
   hdr.fillSprite(cc.frame);
   hdr.setTextDatum(ML_DATUM);
   hdr.setTextColor(cc.hdrInk, cc.frame);
-  const char* title = st.snap ? CAT_TITLE[pageCat[page]] : "AIMonitor";
+  const char* title = st.snap ? CAT_TITLE[(Category)pageCat[page]] : "AIMonitor";
   hdr.drawString(title, 6, HEADER_H / 2 + 1, 4);
   const int titleRight = 6 + hdr.textWidth(title, 4) + 4;
 
@@ -346,15 +359,18 @@ void drawHeader(const UiState& st) {
     hdr.drawString(buf, W - 6, HEADER_H / 2, 2);
   }
 
-  // ปุ่มสลับธีม + ปุ่มหมุนจอ
-  hdr.drawRoundRect(themeBtnX(), BTN_Y, BTN_W, BTN_H, 4, cc.hdrTrack);
-  drawThemeIcon(hdr, themeBtnX() + BTN_W / 2, HEADER_H / 2, cc.hdrInk2, cc.frame);
-  hdr.drawRoundRect(btnX(), BTN_Y, BTN_W, BTN_H, 4, cc.hdrTrack);
-  drawRotateIcon(hdr, btnX() + BTN_W / 2, HEADER_H / 2, cc.hdrInk2, cc.frame);
+  // ปุ่ม pause + ปุ่มสลับธีม + ปุ่มหมุนจอ (พิกัดเดียวกับ headerHit ใน controls.h)
+  hdr.drawRoundRect(pauseBtnX(W), BTN_Y, BTN_W, BTN_H, 4, cc.hdrTrack);
+  if (paused) drawPlayIcon(hdr, pauseBtnX(W) + BTN_W / 2, HEADER_H / 2, cc.hdrInk2);
+  else drawPauseIcon(hdr, pauseBtnX(W) + BTN_W / 2, HEADER_H / 2, cc.hdrInk2);
+  hdr.drawRoundRect(themeBtnX(W), BTN_Y, BTN_W, BTN_H, 4, cc.hdrTrack);
+  drawThemeIcon(hdr, themeBtnX(W) + BTN_W / 2, HEADER_H / 2, cc.hdrInk2, cc.frame);
+  hdr.drawRoundRect(rotateBtnX(W), BTN_Y, BTN_W, BTN_H, 4, cc.hdrTrack);
+  drawRotateIcon(hdr, rotateBtnX(W) + BTN_W / 2, HEADER_H / 2, cc.hdrInk2, cc.frame);
 
-  // ข้อความสถานะ/จุดบอกหน้า อยู่กึ่งกลางระหว่างชื่อหน้ากับปุ่ม
-  const int mid = (titleRight + themeBtnX()) / 2;
-  const int room = themeBtnX() - titleRight - 4;
+  // ข้อความสถานะ/จุดบอกหน้า อยู่กึ่งกลางระหว่างชื่อหน้ากับปุ่ม pause
+  const int mid = (titleRight + pauseBtnX(W)) / 2;
+  const int room = pauseBtnX(W) - titleRight - 4;
   hdr.setTextDatum(MC_DATUM);
   if (!st.snap) {
     hdr.setTextColor(cc.hdrInk2, cc.frame);
@@ -362,8 +378,12 @@ void drawHeader(const UiState& st) {
   } else if (st.linkStale) {
     snprintf(buf, sizeof buf, "no update %lum", (unsigned long)(st.secsSinceFrame / 60));
     hdr.setTextColor(C_SEV[SEV_VERY_HIGH], cc.frame);
-    const uint8_t font = hdr.textWidth(buf, 2) <= room ? 2 : 1;
-    fitText(hdr, buf, room, font);
+    uint8_t font = hdr.textWidth(buf, 2) <= room ? 2 : 0;
+    if (font == 0) {  // ไม่พอ → "stale Nm" สั้นกว่า ฟอนต์ 2 แล้วยังไม่พอค่อยฟอนต์ 1 ผ่าน fitText
+      snprintf(buf, sizeof buf, "stale %lum", (unsigned long)(st.secsSinceFrame / 60));
+      font = hdr.textWidth(buf, 2) <= room ? 2 : 1;
+      if (font == 1) fitText(hdr, buf, room, font);
+    }
     hdr.drawString(buf, mid, HEADER_H / 2, font);
   } else if (pageCount > 1) {
     int dx = min(12, room / pageCount), x = mid - (pageCount - 1) * dx / 2;
@@ -385,9 +405,7 @@ void drawGauge(const Provider& p, const QuotaWindow* w, Category cat, const Layo
   spr.fillSprite(cc.bg);
 
   // กรอบของบริการ สีตรงข้ามกับพื้น (สีเดียวกับแถบบน)
-  for (int k = 0; k < FRAME_W; k++)
-    spr.drawRoundRect(FRAME_MARGIN + k, FRAME_MARGIN + k, L.cellW - 2 * (FRAME_MARGIN + k),
-                      L.cellH - 2 * (FRAME_MARGIN + k), 8 - k, cc.frame);
+  drawFrame(spr, L.cellW, L.cellH);
 
   // วงโค้งเล็กกว่าพื้นที่ที่จัดไว้ (GAUGE_SCALE) จุดกึ่งกลางคงเดิม
   const int r = (int)(L.ring * GAUGE_SCALE) / 2;
@@ -425,20 +443,7 @@ void drawGauge(const Provider& p, const QuotaWindow* w, Category cat, const Layo
 
   // สถานะใต้ตัวเลข (ช่องว่างด้านล่างของวงโค้ง)
   char status[sizeof p.err];
-  uint16_t statusColor;
-  if (!w) {
-    strlcpy(status, p.err[0] ? p.err : "No data", sizeof status);
-    statusColor = p.err[0] ? C_SEV[SEV_CRITICAL] : cc.muted;
-  } else if (w->lock[0]) {
-    strlcpy(status, "Locked", sizeof status);
-    statusColor = C_SEV[SEV_CRITICAL];
-  } else if (p.stale) {
-    strlcpy(status, "Stale", sizeof status);
-    statusColor = cc.muted;
-  } else {
-    strlcpy(status, w->hasPct ? SEV_LABEL[sev] : "", sizeof status);
-    statusColor = C_SEV[sev];
-  }
+  uint16_t statusColor = statusOf(p, w, status, sizeof status);
   if (status[0]) {
     uint8_t font = d >= 70 ? 2 : 1;
     fitText(spr, status, (int)(r * 1.3f), font);
@@ -480,6 +485,133 @@ void drawGauge(const Provider& p, const QuotaWindow* w, Category cat, const Layo
   spr.pushSprite(x, y);
 }
 
+void drawBarRow(const Provider& p, const QuotaWindow* w, Category cat, const BarRows& B, int y, uint32_t now) {
+  spr.fillSprite(cc.bg);
+  drawFrame(spr, W, B.rowH);
+
+  const int x0 = FRAME_INSET, x1 = W - FRAME_INSET, top = FRAME_INSET;
+  const Severity sev = w ? effectiveSeverity(*w) : SEV_NORMAL;
+  const uint16_t fill = p.stale ? cc.muted : C_SEV[sev];
+  const bool hasPct = w != nullptr && w->hasPct;
+
+  if (B.singleLine) {
+    const int cy = B.rowH / 2;
+    drawLogo(spr, p, x0 + 7, cy, 14);
+    char nameBuf[32];
+    strlcpy(nameBuf, shortName(p), sizeof nameBuf);
+    fitText(spr, nameBuf, (x0 + 110) - (x0 + 18), 2);
+    spr.setTextDatum(ML_DATUM);
+    spr.setTextColor(p.stale ? cc.muted : cc.ink, cc.bg);
+    spr.drawString(nameBuf, x0 + 18, cy, 2);
+
+    char rightBuf[sizeof p.err];
+    uint16_t rightColor;
+    if (w != nullptr && !w->lock[0] && !p.stale) {
+      if (hasPct) snprintf(rightBuf, sizeof rightBuf, "%d%%", (int)(w->pct + 0.5f));
+      else strlcpy(rightBuf, "--", sizeof rightBuf);
+      rightColor = hasPct ? cc.ink : cc.muted;
+    } else {
+      rightColor = statusOf(p, w, rightBuf, sizeof rightBuf);
+    }
+    if (rightBuf[0]) {
+      fitText(spr, rightBuf, 56, 2);
+      spr.setTextDatum(MR_DATUM);
+      spr.setTextColor(rightColor, cc.bg);
+      spr.drawString(rightBuf, x1, cy, 2);
+    }
+
+    if (w != nullptr) {
+      const int barX = x0 + 116;
+      const int trackW = (x1 - 62) - barX;
+      if (trackW > 0) {
+        spr.fillSmoothRoundRect(barX, cy - 4, trackW, 8, 4, cc.track, cc.bg);
+        int fw = barFillWidth(trackW, hasPct, hasPct ? w->pct : 0.0f, 8);
+        if (fw > 0) spr.fillSmoothRoundRect(barX, cy - 4, fw, 8, 4, fill, cc.track);
+      }
+    }
+    spr.pushSprite(0, y);
+    return;
+  }
+
+  constexpr int PCT_COL = 70;
+  const int barRight = x1 - PCT_COL - 6;
+  const int trackW = barRight - x0;
+
+  // A: สถานะชิดขวา (ไม่เกินครึ่งหนึ่ง) แล้วโลโก้ + ชื่อชิดซ้ายในพื้นที่ที่เหลือ
+  char status[sizeof p.err];
+  uint16_t statusColor = statusOf(p, w, status, sizeof status);
+  int statusW = 0;
+  if (status[0]) {
+    fitText(spr, status, trackW / 2, 2);
+    statusW = spr.textWidth(status, 2);
+    spr.setTextDatum(MR_DATUM);
+    spr.setTextColor(statusColor, cc.bg);
+    spr.drawString(status, barRight, top + 8, 2);
+  }
+  drawLogo(spr, p, x0 + 7, top + 8, 14);
+  char nameBuf[32];
+  strlcpy(nameBuf, shortName(p), sizeof nameBuf);
+  const int nameX = x0 + 18;
+  const int nameLimit = status[0] ? (barRight - statusW - 6) : barRight;
+  fitText(spr, nameBuf, nameLimit - nameX, 2);
+  spr.setTextDatum(ML_DATUM);
+  spr.setTextColor(p.stale ? cc.muted : cc.ink, cc.bg);
+  spr.drawString(nameBuf, nameX, top + 8, 2);
+
+  // B: แถบเปอร์เซ็นต์
+  spr.fillSmoothRoundRect(x0, top + 21, trackW, 10, 5, cc.track, cc.bg);
+  int fw = barFillWidth(trackW, hasPct, hasPct ? w->pct : 0.0f, 10);
+  if (fw > 0) spr.fillSmoothRoundRect(x0, top + 21, fw, 10, 5, fill, cc.track);
+
+  // ตัวเลข % คร่อม A + B
+  char pctBuf[16];
+  if (hasPct) snprintf(pctBuf, sizeof pctBuf, "%d%%", (int)(w->pct + 0.5f));
+  else strlcpy(pctBuf, "--", sizeof pctBuf);
+  uint8_t pctFont = spr.textWidth(pctBuf, 4) <= PCT_COL ? 4 : 2;
+  spr.setTextDatum(MR_DATUM);
+  spr.setTextColor(hasPct ? cc.ink : cc.muted, cc.bg);
+  spr.drawString(pctBuf, x1, top + 17, pctFont);
+
+  // C: ชื่อย่อย + นับถอยหลัง
+  if (B.showCountdown) {
+    int subMaxW = x1 - x0;
+    char unit[24], compact[24];
+    if (w && countdownText(w->reset, now, cat == CAT_SESSION, unit, compact, sizeof unit)) {
+      const char* cd = spr.textWidth(unit, 2) <= (x1 - x0) ? unit : compact;
+      int cdW = spr.textWidth(cd, 2);
+      spr.setTextDatum(MR_DATUM);
+      spr.setTextColor(cc.ink2, cc.bg);
+      spr.drawString(cd, x1, top + 43, 2);
+      subMaxW = (x1 - cdW - 8) - x0;
+    }
+    if (w) {
+      char sub[sizeof w->title];
+      subLabel(*w, cat, sub, sizeof sub);
+      if (sub[0] && subMaxW > 0) {
+        fitText(spr, sub, subMaxW, 2);
+        spr.setTextDatum(ML_DATUM);
+        spr.setTextColor(cc.muted, cc.bg);
+        spr.drawString(sub, x0, top + 43, 2);
+      }
+    }
+  }
+
+  // D: แถบเวลาที่เหลือ
+  if (B.showTimeBar) {
+    const uint32_t span = CAT_SECONDS[cat];
+    if (w && span && w->reset && now) {
+      const int tw = x1 - x0;
+      float left = w->reset > now ? (float)(w->reset - now) / span : 0.0f;
+      left = constrain(left, 0.0f, 1.0f);
+      spr.fillSmoothRoundRect(x0, top + 52, tw, 4, 2, cc.track, cc.bg);
+      int tfw = (int)(tw * left + 0.5f);
+      if (tfw >= 4) spr.fillSmoothRoundRect(x0, top + 52, tfw, 4, 2, p.stale ? cc.muted : C_ACCENT, cc.track);
+    }
+  }
+
+  spr.pushSprite(0, y);
+}
+
 void drawWaiting() {
   tft.fillRect(0, HEADER_H, W, H - HEADER_H, cc.bg);
   tft.setTextDatum(MC_DATUM);
@@ -508,14 +640,8 @@ void uiOrientationChanged() {
   tft.fillScreen(cc.bg);
 }
 
-// สองปุ่มติดกัน: แบ่งพื้นที่เผื่อพลาดที่กึ่งกลางช่องว่างระหว่างปุ่ม
-bool uiHitRotateButton(int x, int y) {
-  return x >= btnX() - BTN_GAP / 2 && x <= btnX() + BTN_W + BTN_HIT_SLACK && y <= HEADER_H + BTN_HIT_SLACK;
-}
-
-bool uiHitThemeButton(int x, int y) {
-  return x >= themeBtnX() - BTN_HIT_SLACK && x < btnX() - BTN_GAP / 2 && y <= HEADER_H + BTN_HIT_SLACK;
-}
+// แตะในแถบบน: ใช้ตาราง hit จาก controls.h กับความกว้างจอปัจจุบัน
+HeaderHit uiHeaderHit(int x, int y) { return headerHit(x, y, W); }
 
 void uiSetLightTheme(bool light) {
   lightTheme = light;
@@ -525,14 +651,41 @@ void uiSetLightTheme(bool light) {
 
 bool uiLightTheme() { return lightTheme; }
 
+// เลื่อนหน้าจากหน้าที่แสดง: จำหน้าที่ผู้ใช้เลือกใหม่ด้วย
 void uiNextPage() {
-  if (pageCount > 1) page = (page + 1) % pageCount;
+  if (pageCount > 1) {
+    page = (page + 1) % pageCount;
+    selCat = pageCat[page];
+  }
 }
 
 int uiPageCount() { return pageCount; }
 
+uint8_t uiShownCategory() { return pageCat[page]; }
+
+uint8_t uiSelectedCategory() { return selCat; }
+
+bool uiShowingData() { return snapSeen; }
+
+void uiSelectCategory(uint8_t c) { selCat = c >= CAT_COUNT ? 0 : c; }  // ค่านอกหมวด → หน้าแรก; มีผลใน buildPages ครั้งถัดไป
+
+void uiSetPaused(bool p) { paused = p; }  // ไอคอนในแถบบนวาดใหม่ในรอบถัดไป
+
+bool uiPaused() { return paused; }
+
+void uiSetStyle(uint8_t style) {
+  uint8_t s = sanitizeStyle(style);
+  if (s != displayStyle) {
+    displayStyle = s;
+    lastDrawnKey = -1;
+  }
+}
+
+uint8_t uiStyle() { return displayStyle; }
+
 void uiRender(const UiState& st) {
   buildPages(st.snap);
+  snapSeen = st.snap != nullptr;
   drawHeader(st);
 
   if (!st.snap) {
@@ -546,7 +699,7 @@ void uiRender(const UiState& st) {
     return;
   }
 
-  const Category cat = pageCat[page];
+  const Category cat = (Category)pageCat[page];
   Item items[MAX_ITEMS];
   const int n = collectItems(*st.snap, cat, items);
   bool hasSub = false;
@@ -557,10 +710,28 @@ void uiRender(const UiState& st) {
     hasSub = sub[0] != 0;
   }
 
-  const Layout L = computeLayout(n, hasSub);
-  const int key = (page * 32 + n) * 2 + (hasSub ? 1 : 0);
+  const int key = ((page * 32 + n) * 2 + (hasSub ? 1 : 0)) * 2 + displayStyle;
   if (key != lastDrawnKey) tft.fillRect(0, HEADER_H, W, H - HEADER_H, cc.bg);
   lastDrawnKey = key;
+
+  if (displayStyle == STYLE_BAR) {
+    const BarRows B = barRows(n, BODY_H);
+    ensureSprite(W, B.rowH);
+    if (!sprW) {
+      drawMessage("Out of memory", C_SEV[SEV_CRITICAL]);
+      lastDrawnKey = -4;
+      return;
+    }
+    const int y0 = BODY_Y + (BODY_H - B.rows * B.rowH) / 2;
+    for (int i = 0; i < B.rows; i++) {
+      const Provider& p = st.snap->p[items[i].p];
+      const QuotaWindow* w = items[i].w >= 0 ? &p.w[items[i].w] : nullptr;
+      drawBarRow(p, w, cat, B, y0 + i * B.rowH, st.epochNow);
+    }
+    return;
+  }
+
+  const Layout L = computeLayout(n, hasSub);
 
   ensureSprite(L.cellW, L.cellH);
   if (!sprW) {

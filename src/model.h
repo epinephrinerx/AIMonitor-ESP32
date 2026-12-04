@@ -29,6 +29,7 @@ struct Provider {
 struct Snapshot {
   uint32_t now;
   int32_t tzMin;
+  uint8_t style;    // STYLE_GAUGE / STYLE_BAR / STYLE_KEEP (ไม่เปลี่ยนค่าเดิม)
   uint8_t count;
   Provider p[MAX_PROVIDERS];
 };

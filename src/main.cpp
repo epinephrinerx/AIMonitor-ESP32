@@ -1,7 +1,8 @@
 // AIMonitor display สำหรับ ESP32-2432S028 (CYD 2USB, ILI9341 + XPT2046)
 // รับ snapshot โควตาจาก AIMonitor บน PC ผ่าน USB serial (ดู docs/PROTOCOL.md)
 // หน้า Session / Weekly (service ละหนึ่ง gauge), แตะจอ = เปลี่ยนหน้า, หน้าเปลี่ยนเองทุก 10 วินาที
-// ปุ่มข้างนาฬิกา (หรือกดค้าง 2 วินาทีตรงไหนก็ได้) = หมุนจอทีละ 90° และจำไว้ใน NVS
+// แถบบน: ⏸ pause, ◐ ธีม, ⟳ กลับหัวจอ 180° (แนวนอนเท่านั้น) — จำทั้งหมดใน NVS
+// กดค้าง 2 วินาทีตรงไหนก็ได้ = กลับหัวจอเช่นกัน
 
 #include <Arduino.h>
 #include <Preferences.h>
@@ -10,25 +11,23 @@
 #include <XPT2046_Touchscreen.h>
 #include "model.h"
 #include "ui.h"
+#include "controls.h"
 
 constexpr int TOUCH_CLK = 25, TOUCH_MISO = 39, TOUCH_MOSI = 32, TOUCH_CS = 33, TOUCH_IRQ = 36;
 constexpr int LED_R = 4, LED_G = 16, LED_B = 17;  // active LOW
 
 constexpr size_t SERIAL_LINE_MAX = 4096;
 constexpr uint32_t STALE_AFTER_SEC = 180;  // PC ส่ง heartbeat อย่างน้อยทุก 60 วิ
-constexpr uint32_t PAGE_ROTATE_MS = 10000;
 constexpr uint32_t LONG_PRESS_MS = 2000;
 
 // ค่า raw ของ XPT2046 บน CYD (หลัง ts.setRotation แปลงแกนให้ตรงกับจอแล้ว)
 constexpr int RAW_MIN = 200, RAW_MAX = 3800;
 
-constexpr uint8_t DEFAULT_ROTATION = 3;  // MADCTL 0xE8 แบบเฟิร์มแวร์เดิม
-
 TFT_eSPI tft;
 SPIClass touchSpi(VSPI);
 XPT2046_Touchscreen ts(TOUCH_CS, TOUCH_IRQ);
 Preferences prefs;
-uint8_t rotation = DEFAULT_ROTATION;
+uint8_t rotation = ROTATION_LANDSCAPE_DEFAULT;  // ทิศแนวนอนเท่านั้น (1 หรือ 3)
 
 Snapshot snap;
 bool hasSnap = false;
@@ -81,11 +80,17 @@ void handleLine(char* s) {
     Serial.printf("err %s\n", error.c_str());
     return;
   }
+  bool changed = incoming.style != STYLE_KEEP && incoming.style != uiStyle();
+  if (changed) {
+    uiSetStyle(incoming.style);
+    prefs.putUChar("style", incoming.style);
+  }
   snap = incoming;
   hasSnap = true;
   frameMillis = millis();
   dirty = true;
   Serial.println("ok");
+  if (changed) Serial.printf("style %u\n", uiStyle());
 }
 
 void pollSerial() {
@@ -107,14 +112,14 @@ void pollSerial() {
 }
 
 void applyRotation(uint8_t r) {
-  rotation = r & 3;
+  rotation = r;  // ผู้เรียกส่งทิศแนวนอนมาแล้ว (1 หรือ 3) ไม่ต้อง clamp หรือ assert
   tft.setRotation(rotation);
   ts.setRotation(rotation);  // XPT2046 ใช้เลขทิศชุดเดียวกับ TFT_eSPI
   uiOrientationChanged();
 }
 
 void rotateScreen() {
-  applyRotation(rotation + 1);
+  applyRotation(flipRotation(rotation));
   prefs.putUChar("rot", rotation);
   Serial.printf("rotation %u\n", rotation);
 }
@@ -141,7 +146,10 @@ void setup() {
 
   prefs.begin("aimonitor", false);
   uiSetLightTheme(prefs.getBool("light", false));
-  applyRotation(prefs.getUChar("rot", DEFAULT_ROTATION));
+  applyRotation(landscapeRotation(prefs.getUChar("rot", ROTATION_LANDSCAPE_DEFAULT)));  // ไม่เขียนค่ากลับตอนบูต
+  uiSetPaused(prefs.getBool("pause", false));
+  if (uiPaused()) uiSelectCategory(prefs.getUChar("pcat", 0));  // ไม่ pause → เริ่มหน้าแรกเหมือนเดิม
+  uiSetStyle(sanitizeStyle(prefs.getUChar("style", STYLE_GAUGE)));
   uiBegin();
   Serial.printf("hello aimonitor-cyd %d\n", PROTOCOL_VERSION);
 }
@@ -169,20 +177,42 @@ void loop() {
     rotateScreen();
     redraw = true;
   } else if (!touched && wasTouched && !longPressDone) {
-    if (uiHitRotateButton(pressX, pressY)) {
-      rotateScreen();
-    } else if (uiHitThemeButton(pressX, pressY)) {
-      uiSetLightTheme(!uiLightTheme());
-      prefs.putBool("light", uiLightTheme());
-    } else {
-      uiNextPage();
-      lastPageTurn = millis();
+    // แตะสั้นแล้วปล่อย: ตัดสินตามปุ่มในแถบบน (พิกัดตอนเริ่มแตะ)
+    switch (uiHeaderHit(pressX, pressY)) {
+      case HIT_ROTATE:
+        rotateScreen();
+        break;
+      case HIT_THEME:
+        uiSetLightTheme(!uiLightTheme());
+        prefs.putBool("light", uiLightTheme());
+        break;
+      case HIT_PAUSE: {
+        uiSetPaused(!uiPaused());
+        prefs.putBool("pause", uiPaused());
+        if (uiPaused()) {
+          // เริ่ม pause: ค้างหน้าที่ผู้ใช้เห็นอยู่ตอนกด (ถ้ายังไม่มี snapshot ไม่เปลี่ยนหน้าที่เลือก)
+          if (uiShowingData()) uiSelectCategory(uiShownCategory());
+          // ทุกกรณีบันทึกหน้าที่จะค้างจริง ค่าใน NVS จึงตรงกับหน้าที่ค้างเสมอ
+          prefs.putUChar("pcat", uiSelectedCategory());
+        } else {
+          lastPageTurn = millis();  // หน้าถัดไปมาใน 10 วินาที ไม่ใช่ทันที
+        }
+        break;
+      }
+      default: {  // ไม่โดนปุ่มใด: เปลี่ยนหน้า
+        const uint8_t before = uiShownCategory();
+        uiNextPage();
+        lastPageTurn = millis();
+        // ตอน pause: บันทึกเฉพาะเมื่อหน้าที่แสดงเปลี่ยนจริง (หน้าเดียวแตะแล้วไม่เปลี่ยน ไม่เขียน NVS)
+        if (uiPaused() && uiShownCategory() != before) prefs.putUChar("pcat", uiShownCategory());
+        break;
+      }
     }
     redraw = true;
   }
   wasTouched = touched;
 
-  if (uiPageCount() > 1 && millis() - lastPageTurn >= PAGE_ROTATE_MS) {
+  if (shouldAutoTurn(uiPaused(), uiPageCount(), millis() - lastPageTurn)) {
     uiNextPage();
     lastPageTurn = millis();
     redraw = true;

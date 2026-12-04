@@ -1,5 +1,7 @@
 #pragma once
+#include <stdint.h>
 #include "model.h"
+#include "controls.h"
 
 struct UiState {
   const Snapshot* snap;     // nullptr = ยังไม่เคยได้รับข้อมูล
@@ -16,10 +18,22 @@ int uiPageCount();
 // ต้องเรียกหลัง tft.setRotation(): ปรับขนาดจอ/เลย์เอาต์ แล้ววาดใหม่ทั้งจอในรอบถัดไป
 void uiOrientationChanged();
 
-// พิกัดที่แตะ (หลังแปลงตามทิศจอแล้ว) โดนปุ่มหมุนจอข้างนาฬิกาหรือไม่ (เผื่อขอบให้กดง่าย)
-bool uiHitRotateButton(int x, int y);
+// แตะในแถบบน (พิกัดหลังแปลงตามทิศจอแล้ว): ปุ่ม pause/ธีม/หมุนจอ หรือไม่โดนปุ่มใด
+HeaderHit uiHeaderHit(int x, int y);
 
-// ปุ่มสลับธีมสว่าง/มืด ซ้ายของปุ่มหมุนจอ
-bool uiHitThemeButton(int x, int y);
 void uiSetLightTheme(bool light);  // วาดใหม่ทั้งจอในรอบถัดไป
 bool uiLightTheme();
+
+// หน้าที่ผู้ใช้เลือก กับหน้าที่แสดง (spec เฟส 1 §2)
+uint8_t uiShownCategory();         // หน้าที่แสดงอยู่ตอนนี้
+uint8_t uiSelectedCategory();      // หน้าที่ผู้ใช้เลือก (ยังจำไว้แม้หน้านั้นยังไม่มีข้อมูล)
+bool uiShowingData();              // รอบวาดล่าสุดมี snapshot — false ตั้งแต่บูตจนได้ snapshot แรก
+void uiSelectCategory(uint8_t c);  // เปลี่ยนหน้าที่เลือก มีผลในรอบวาดถัดไป
+
+// pause (R-002): ไอคอนในแถบบน; วาดแถบบนใหม่ในรอบถัดไป
+void uiSetPaused(bool paused);
+bool uiPaused();
+
+// รูปแบบการแสดงผล (R-003): gauge หรือ bar; ค่าเปลี่ยนจริง → ล้างและวาดพื้นที่เนื้อหาใหม่ในรอบถัดไป
+void uiSetStyle(uint8_t style);
+uint8_t uiStyle();

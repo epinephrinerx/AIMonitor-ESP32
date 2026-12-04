@@ -18,11 +18,12 @@ percentages, severity and reset times over USB serial.
   the service logo and name (same type size for every service on the page), a countdown to the reset and a bar
   that empties as the reset approaches (5 hours for Session, 7 days for Weekly).
 - Countdown: always `2h 05m 09s` on the Session page; `3d 04h 12m` on the Weekly page.
+- Two display styles, chosen in AIMonitor's ESP32 settings: gauges (default) or bars, one row per service; the board remembers the choice.
 - Light and dark theme: the screen background is one colour, the frames and the header bar the opposite colour.
 - `--` when a service reports no percentage (never an invented value), `Locked` for a locked window, grey `Stale`
   when the PC's last refresh of that service failed. A service with no data at all shows `--` and the reason on
   every page.
-- Page name, clock and page dots in the header; "no update Nm" when the PC has been silent for 3 minutes.
+- Page name, clock and page dots in the header; "no update Nm" when the PC has been silent for 3 minutes (shown as shorter "stale Nm" instead when it doesn't fit).
 - The RGB LED on the back: off when all is normal, yellow for High/Very high, red for Critical.
 
 ## Controls
@@ -30,9 +31,10 @@ percentages, severity and reset times over USB serial.
 | Action | Result |
 |---|---|
 | Tap anywhere | Next page (pages also turn by themselves every 10 s) |
-| Tap ⟳ beside the clock | Rotate the screen 90° (portrait or landscape; remembered across power cycles) |
+| Tap ⟳ beside the clock | Turn the screen upside down (180°, landscape only; remembered across power cycles) |
 | Tap ◐ left of ⟳ | Switch between the light and dark theme (remembered across power cycles) |
-| Hold 2 s anywhere | Rotate as well |
+| Tap ⏸ left of ◐ | Hold the current page (▶ resumes; tapping elsewhere still turns the page; remembered across power cycles) |
+| Hold 2 s anywhere | Turn the screen upside down as well |
 
 ## Hardware
 
@@ -73,6 +75,7 @@ DTR and RTS off, otherwise the board's auto-reset circuit reboots it.
 
 ```
 python tools/send_mock.py --port COM5 --interval 5
+python tools/send_mock.py --port COM5 --style bar --once
 ```
 
 ## Layout
